@@ -1,0 +1,15 @@
+[project]
+name = "privacy-preserving-federated-learning"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pillow>=10.0",
+    "pyyaml>=6.0",
+    "scikit-learn>=1.4.0",
+    "torch>=2.3.0",
+    "torchvision>=0.18.0",
+    "tqdm>=4.66.0",
+    "xlrd==1.2.0",
+]

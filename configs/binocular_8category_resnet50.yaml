@@ -1,0 +1,80 @@
+experiment:
+  name: binocular_8category_resnet50
+  output_dir: outputs/binocular_8category_resnet50
+
+data:
+  dataset_root: /home/a/datasets/OIA-ODIR
+  image_size: 224
+  input_mode: binocular
+  site_split:
+    num_sites: 5
+    seed: 42
+    shuffle: true
+  augment:
+    random_horizontal_flip: true
+    color_jitter: true
+
+task:
+  name: eight_category
+  label_names:
+    - N
+    - D
+    - G
+    - C
+    - A
+    - H
+    - M
+    - O
+
+model:
+  backbone: resnet50
+  pretrained: true
+  fusion: concat
+  outer_dim: 128
+  dropout: 0.1
+
+train:
+  seed: 42
+  device: auto
+  mixed_precision: true  # 混合精度训练；仅在 CUDA 上生效，可减少显存占用并提升训练速度
+  batch_size: 128
+  num_workers: 8
+  federated_rounds: 5  # 联邦训练总轮数
+  local_epochs: 10
+  optimizer:
+    name: adamw
+    lr: 0.0001
+    weight_decay: 0.0001
+  log_interval: 20
+
+privacy:
+  enabled: false
+  clip_norm: 1.0  # 对本地模型更新做裁剪时的范数上限
+  sensitivity: 1.0  # 差分隐私里的敏感度参数
+  noise_std: 0.01  # 高斯噪声标准差；值越大，隐私更强，但性能通常会下降
+
+domain_adaptation:
+  domain_confusion:
+    enabled: true  # 是否启用第一步领域适配：domain confusion
+    epochs: 5  # domain confusion 阶段训练多少个 epoch
+    hidden_dim: 512  # 判别器隐藏层维度
+    grl_lambda: 1.0  # Gradient Reversal Layer 的反向梯度系数；越大，对抗更强
+    lambda_cls: 1.0  # 分类损失权重
+    lambda_dis: 0.1  # 领域判别损失权重
+    optimizer:
+      name: adamw
+      lr: 0.00005
+      weight_decay: 0.0001
+  multi_expert:
+    enabled: true  # 是否启用论文里的最终 6 模型投票
+    strategy: mean  # 1个 domain adaptive CNN + 5个 local CNN，等权平均投票
+
+eval:
+  threshold: 0.5  # 二分类概率阈值；大于等于该值判为正类
+  splits:
+    - on_site  # 评估 on-site test set
+    - off_site  # 评估 off-site test set
+  author_eval:
+    enabled: true  # 是否额外调用数据集作者提供的 evaluation.py 做官方风格评估
+    csv_dir: prediction_csvs  # 生成的预测 CSV 保存目录名
+    monocular_aggregation: mean  # 单眼模式下，把同一病人的左右眼预测如何聚合成 patient-level 结果；mean 表示取平均

@@ -1,0 +1,80 @@
+experiment:
+  name: resnet50_fed_da
+  output_dir: outputs/resnet50_fed_da
+
+data:
+  dataset_root: /home/a/datasets/OIA-ODIR
+  image_size: 224
+  input_mode: binocular
+  site_split:
+    num_sites: 5
+    seed: 42
+    shuffle: true
+  augment:
+    random_horizontal_flip: false
+    color_jitter: false
+
+task:
+  name: eight_category
+  label_names:
+    - N
+    - D
+    - G
+    - C
+    - A
+    - H
+    - M
+    - O
+
+model:
+  backbone: resnet50
+  pretrained: true
+  fusion: concat
+  outer_dim: 128
+  dropout: 0.0
+
+train:
+  seed: 42
+  device: auto
+  mixed_precision: true
+  batch_size: 8
+  num_workers: 4
+  federated_rounds: 5
+  local_epochs: 1
+  optimizer:
+    name: adamw
+    lr: 0.0001
+    weight_decay: 0.0001
+  log_interval: 20
+
+privacy:
+  enabled: false
+  clip_norm: 1.0
+  sensitivity: 1.0
+  noise_std: 0.01
+
+domain_adaptation:
+  domain_confusion:
+    enabled: true
+    epochs: 2
+    hidden_dim: 512
+    grl_lambda: 1.0
+    lambda_cls: 1.0
+    lambda_dis: 0.1
+    optimizer:
+      name: adamw
+      lr: 0.00005
+      weight_decay: 0.0001
+  multi_expert:
+    enabled: true
+    strategy: mean
+
+eval:
+  threshold: 0.5
+  splits:
+    - on_site
+    - off_site
+  author_eval:
+    enabled: true
+    csv_dir: prediction_csvs
+    monocular_aggregation: mean

@@ -1,0 +1,678 @@
+import json
+from contextlib import nullcontext
+from copy import deepcopy
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from src.data.odir import build_dataset_bundle
+from src.models.backbone import build_model
+from src.models.domain_adaptation import DomainDiscriminator, gradient_reverse
+from src.utils.author_eval import load_ground_truth_ids, run_author_evaluation, write_author_submission_csv
+from src.utils.checkpoint import cpu_state_dict, save_checkpoint
+from src.utils.common import choose_device, move_batch_to_device
+from src.utils.metrics import compute_metrics
+from src.utils.seed import set_seed
+
+
+def _build_dataloader(dataset, batch_size, num_workers, shuffle):
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=True,
+    )
+
+
+def _make_optimizer(parameters, optimizer_cfg):
+    name = optimizer_cfg["name"].lower()
+    lr = float(optimizer_cfg["lr"])
+    weight_decay = float(optimizer_cfg.get("weight_decay", 0.0))
+
+    if name == "sgd":
+        return torch.optim.SGD(parameters, lr=lr, momentum=0.9, weight_decay=weight_decay)
+    if name == "adam":
+        return torch.optim.Adam(parameters, lr=lr, weight_decay=weight_decay)
+    if name == "adamw":
+        return torch.optim.AdamW(parameters, lr=lr, weight_decay=weight_decay)
+
+    raise ValueError(f"Unsupported optimizer: {optimizer_cfg['name']}")
+
+
+def _forward_model(model, batch):
+    if model.input_mode == "monocular":
+        return model(batch["image"])
+    return model(batch["left_image"], batch["right_image"])
+
+
+def _extract_features(model, batch):
+    if model.input_mode == "monocular":
+        return model.extract_features(batch["image"])
+    return model.extract_features(batch["left_image"], batch["right_image"])
+
+
+def _multitask_ce_loss(logits, labels):
+    losses = []
+    for task_idx in range(logits.shape[1]):
+        losses.append(F.cross_entropy(logits[:, task_idx, :], labels[:, task_idx].long()))
+    return torch.stack(losses).mean()
+
+
+def _evaluate_classifier(model, loader, device, label_names, threshold):
+    outputs = _collect_classifier_outputs(model, loader, device)
+    return compute_metrics(outputs["y_true"], outputs["y_prob"], threshold=threshold, label_names=label_names)
+
+
+def _set_requires_grad(module, enabled):
+    for parameter in module.parameters():
+        parameter.requires_grad_(enabled)
+
+
+class _NoOpGradScaler:
+    def scale(self, loss):
+        return loss
+
+    def step(self, optimizer):
+        optimizer.step()
+
+    def update(self):
+        return None
+
+
+def _use_mixed_precision(config, device):
+    return bool(config["train"].get("mixed_precision", False)) and device.type == "cuda"
+
+
+def _autocast_context(device, enabled):
+    if not enabled:
+        return nullcontext()
+
+    if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
+        return torch.amp.autocast(device_type=device.type)
+
+    if device.type == "cuda":
+        return torch.cuda.amp.autocast()
+
+    return nullcontext()
+
+
+def _make_grad_scaler(device, enabled):
+    if not enabled:
+        return _NoOpGradScaler()
+
+    if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+        try:
+            return torch.amp.GradScaler(device=device.type)
+        except TypeError:
+            return torch.amp.GradScaler()
+
+    if device.type == "cuda":
+        return torch.cuda.amp.GradScaler()
+
+    return _NoOpGradScaler()
+
+
+def _build_eval_loaders(dataset_bundle, batch_size, num_workers, split_names):
+    split_to_dataset = {
+        "on_site": dataset_bundle.on_site_test_set,
+        "off_site": dataset_bundle.off_site_test_set,
+    }
+    eval_loaders = {}
+    for split_name in split_names:
+        if split_name not in split_to_dataset:
+            raise ValueError(f"Unsupported eval split: {split_name}")
+        eval_loaders[split_name] = _build_dataloader(
+            split_to_dataset[split_name],
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=False,
+        )
+    return eval_loaders
+
+
+def _collect_classifier_outputs(model, loader, device):
+    model.eval()
+    all_probs = []
+    all_labels = []
+    all_sample_ids = []
+    all_patient_ids = []
+
+    with torch.no_grad():
+        for batch in loader:
+            batch = move_batch_to_device(batch, device)
+            logits = _forward_model(model, batch)
+            probs = model.logits_to_probs(logits)
+            all_probs.append(probs.cpu())
+            all_labels.append(batch["labels"].cpu())
+            all_sample_ids.extend(list(batch["sample_id"]))
+            all_patient_ids.extend(list(batch["patient_id"]))
+
+    return {
+        "sample_ids": all_sample_ids,
+        "patient_ids": all_patient_ids,
+        "y_prob": torch.cat(all_probs, dim=0).numpy(),
+        "y_true": torch.cat(all_labels, dim=0).numpy(),
+    }
+
+
+def _validate_output_alignment(reference, candidate):
+    if reference["sample_ids"] != candidate["sample_ids"]:
+        raise ValueError("Prediction alignment failed: sample_ids are inconsistent across models.")
+    if reference["patient_ids"] != candidate["patient_ids"]:
+        raise ValueError("Prediction alignment failed: patient_ids are inconsistent across models.")
+    if not np.array_equal(reference["y_true"], candidate["y_true"]):
+        raise ValueError("Prediction alignment failed: y_true is inconsistent across models.")
+
+
+def _average_output_blocks(output_blocks):
+    if not output_blocks:
+        raise ValueError("No prediction outputs were provided for averaging.")
+
+    reference = output_blocks[0]
+    for candidate in output_blocks[1:]:
+        _validate_output_alignment(reference, candidate)
+
+    mean_probabilities = np.mean([output["y_prob"] for output in output_blocks], axis=0)
+    return {
+        "sample_ids": list(reference["sample_ids"]),
+        "patient_ids": list(reference["patient_ids"]),
+        "y_prob": mean_probabilities,
+        "y_true": reference["y_true"].copy(),
+    }
+
+
+def _collect_equal_vote_outputs(models, loader, device):
+    return _average_output_blocks([_collect_classifier_outputs(model, loader, device) for model in models])
+
+
+def _maybe_run_author_eval(config, split_name, outputs, csv_output_dir):
+    author_cfg = config["eval"].get("author_eval", {})
+    if not author_cfg.get("enabled", False):
+        return {
+            "used": False,
+            "reason": "disabled_in_config",
+        }
+
+    if config["task"]["name"] != "eight_category":
+        return {
+            "used": False,
+            "reason": "only_supports_8_category",
+        }
+
+    try:
+        gt_ids = load_ground_truth_ids(config["data"]["dataset_root"], split_name)
+    except Exception as exc:
+        raise RuntimeError(
+            "Failed to load author evaluation dependencies. "
+            "Please install them first with: `uv pip install xlrd==1.2.0 scikit-learn numpy`."
+        ) from exc
+
+    csv_output_dir = Path(csv_output_dir)
+    csv_path = csv_output_dir / f"{split_name}.csv"
+    write_author_submission_csv(
+        csv_path=csv_path,
+        gt_ids=gt_ids,
+        patient_ids=outputs["patient_ids"],
+        probabilities=outputs["y_prob"],
+        aggregation=author_cfg.get("monocular_aggregation", "mean"),
+    )
+    return run_author_evaluation(
+        dataset_root=config["data"]["dataset_root"],
+        split_name=split_name,
+        csv_path=csv_path,
+    )
+
+
+def _evaluation_scope(config):
+    if config["data"]["input_mode"] == "monocular":
+        return "single_eye_sample_level"
+    return "binocular_patient_level"
+
+
+def _build_metric_block(config, split_name, outputs, threshold, label_names, csv_output_dir=None, extra_fields=None):
+    metric_block = compute_metrics(
+        outputs["y_true"],
+        outputs["y_prob"],
+        threshold=threshold,
+        label_names=label_names,
+    )
+    metric_block["evaluation_scope"] = _evaluation_scope(config)
+    if csv_output_dir is not None:
+        metric_block["dataset_author_eval"] = _maybe_run_author_eval(config, split_name, outputs, csv_output_dir)
+    if extra_fields:
+        metric_block.update(extra_fields)
+    return metric_block
+
+
+def _evaluate_model_over_splits(config, model, eval_loaders, device, threshold, label_names, csv_output_dir=None):
+    return {
+        split_name: _build_metric_block(
+            config,
+            split_name,
+            _collect_classifier_outputs(model, loader, device),
+            threshold,
+            label_names,
+            None if csv_output_dir is None else csv_output_dir / split_name,
+        )
+        for split_name, loader in eval_loaders.items()
+    }
+
+
+def _evaluate_equal_vote_over_splits(config, models, eval_loaders, device, threshold, label_names, csv_output_dir=None):
+    extra_fields = {
+        "vote_strategy": "equal_mean",
+        "num_models": len(models),
+    }
+    return {
+        split_name: _build_metric_block(
+            config,
+            split_name,
+            _collect_equal_vote_outputs(models, loader, device),
+            threshold,
+            label_names,
+            None if csv_output_dir is None else csv_output_dir / split_name,
+            extra_fields=extra_fields,
+        )
+        for split_name, loader in eval_loaders.items()
+    }
+
+
+def _train_local_model(base_model, loader, device, config):
+    model = deepcopy(base_model).to(device)
+    optimizer = _make_optimizer(model.parameters(), config["train"]["optimizer"])
+    local_epochs = int(config["train"]["local_epochs"])
+    log_interval = int(config["train"].get("log_interval", 20))
+    use_amp = _use_mixed_precision(config, device)
+    scaler = _make_grad_scaler(device, use_amp)
+
+    model.train()
+    for epoch_idx in range(local_epochs):
+        progress = tqdm(loader, desc=f"Local Epoch {epoch_idx + 1}/{local_epochs}", leave=False)
+        for step_idx, batch in enumerate(progress):
+            batch = move_batch_to_device(batch, device)
+            optimizer.zero_grad(set_to_none=True)
+            with _autocast_context(device, use_amp):
+                logits = _forward_model(model, batch)
+                loss = _multitask_ce_loss(logits, batch["labels"])
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+
+            if step_idx % log_interval == 0:
+                progress.set_postfix(loss=f"{loss.item():.4f}")
+
+    return model
+
+
+def _make_private_state(global_state, trained_state, privacy_cfg):
+    if not privacy_cfg.get("enabled", False):
+        return {key: value.clone() for key, value in trained_state.items()}
+
+    clip_norm = float(privacy_cfg.get("clip_norm", 1.0))
+    noise_std = float(privacy_cfg.get("noise_std", 0.0))
+    sensitivity = float(privacy_cfg.get("sensitivity", 1.0))
+
+    deltas = {}
+    total_sq_norm = 0.0
+    for key, global_value in global_state.items():
+        trained_value = trained_state[key]
+        if trained_value.dtype.is_floating_point:
+            delta = trained_value - global_value
+            deltas[key] = delta
+            total_sq_norm += float(delta.pow(2).sum().item())
+        else:
+            deltas[key] = None
+
+    total_norm = total_sq_norm ** 0.5
+    scale = 1.0
+    if clip_norm > 0 and total_norm > clip_norm:
+        scale = clip_norm / (total_norm + 1e-12)
+
+    private_state = {}
+    for key, global_value in global_state.items():
+        trained_value = trained_state[key]
+        if not trained_value.dtype.is_floating_point:
+            private_state[key] = trained_value.clone()
+            continue
+        delta = deltas[key] * scale
+        if noise_std > 0:
+            noise = torch.randn_like(delta) * (noise_std * sensitivity)
+            delta = delta + noise
+        private_state[key] = global_value + delta
+
+    return private_state
+
+
+def _average_state_dicts(state_dicts, weights):
+    averaged = {}
+    for key in state_dicts[0].keys():
+        first_value = state_dicts[0][key]
+        if first_value.dtype.is_floating_point:
+            averaged[key] = sum(weight * state[key] for weight, state in zip(weights, state_dicts))
+        else:
+            averaged[key] = first_value.clone()
+    return averaged
+
+
+def _instantiate_models_from_states(config, model_states, device):
+    models = []
+    for state in model_states:
+        model = build_model(config)
+        model.load_state_dict(state)
+        model.to(device)
+        models.append(model)
+    return models
+
+
+def _train_domain_confusion_site(global_model, local_state, loader, site_idx, device, config):
+    domain_cfg = config["domain_adaptation"]["domain_confusion"]
+    site_global_model = deepcopy(global_model).to(device)
+    site_local_model = build_model(config).to(device)
+    site_local_model.load_state_dict(local_state)
+    discriminator = DomainDiscriminator(
+        input_dim=site_global_model.feature_dim,
+        hidden_dim=int(domain_cfg.get("hidden_dim", 512)),
+    ).to(device)
+
+    global_optimizer = _make_optimizer(site_global_model.parameters(), domain_cfg["optimizer"])
+    local_optimizer = _make_optimizer(site_local_model.parameters(), domain_cfg["optimizer"])
+    discriminator_optimizer = _make_optimizer(discriminator.parameters(), domain_cfg["optimizer"])
+    lambda_cls = float(domain_cfg.get("lambda_cls", 1.0))
+    lambda_dis = float(domain_cfg.get("lambda_dis", 0.1))
+    grl_lambda = float(domain_cfg.get("grl_lambda", 1.0))
+    epochs = int(domain_cfg.get("epochs", 1))
+    use_amp = _use_mixed_precision(config, device)
+    discriminator_scaler = _make_grad_scaler(device, use_amp)
+    model_scaler = _make_grad_scaler(device, use_amp)
+
+    for epoch_idx in range(epochs):
+        progress = tqdm(loader, desc=f"Domain Confusion {epoch_idx + 1}/{epochs} site={site_idx + 1}", leave=False)
+        for batch in progress:
+            batch = move_batch_to_device(batch, device)
+
+            site_global_model.train()
+            site_local_model.train()
+            discriminator.train()
+
+            with torch.no_grad():
+                with _autocast_context(device, use_amp):
+                    detached_global_features = _extract_features(site_global_model, batch)
+                    detached_local_features = _extract_features(site_local_model, batch)
+
+            domain_labels = torch.cat(
+                [
+                    torch.zeros(detached_global_features.size(0), dtype=torch.long, device=device),
+                    torch.ones(detached_local_features.size(0), dtype=torch.long, device=device),
+                ],
+                dim=0,
+            )
+
+            discriminator_optimizer.zero_grad(set_to_none=True)
+            with _autocast_context(device, use_amp):
+                discriminator_inputs = torch.cat([detached_global_features, detached_local_features], dim=0)
+                discriminator_loss = F.cross_entropy(discriminator(discriminator_inputs), domain_labels)
+            discriminator_scaler.scale(discriminator_loss).backward()
+            discriminator_scaler.step(discriminator_optimizer)
+            discriminator_scaler.update()
+
+            global_optimizer.zero_grad(set_to_none=True)
+            local_optimizer.zero_grad(set_to_none=True)
+            _set_requires_grad(discriminator, False)
+
+            with _autocast_context(device, use_amp):
+                global_features = _extract_features(site_global_model, batch)
+                local_features = _extract_features(site_local_model, batch)
+                local_logits = site_local_model.classify_features(local_features)
+                classification_loss = _multitask_ce_loss(local_logits, batch["labels"])
+
+                adversarial_inputs = torch.cat(
+                    [gradient_reverse(global_features, grl_lambda), gradient_reverse(local_features, grl_lambda)],
+                    dim=0,
+                )
+                adversarial_loss = F.cross_entropy(discriminator(adversarial_inputs), domain_labels)
+                total_loss = lambda_cls * classification_loss + lambda_dis * adversarial_loss
+            model_scaler.scale(total_loss).backward()
+            model_scaler.step(global_optimizer)
+            model_scaler.step(local_optimizer)
+            model_scaler.update()
+
+            _set_requires_grad(discriminator, True)
+            progress.set_postfix(
+                cls=f"{classification_loss.item():.4f}",
+                adv=f"{adversarial_loss.item():.4f}",
+                dis=f"{discriminator_loss.item():.4f}",
+            )
+
+    return cpu_state_dict(site_global_model), cpu_state_dict(site_local_model)
+
+
+def _train_domain_confusion(global_model, local_model_states, site_loaders, device, config):
+    domain_cfg = config["domain_adaptation"]["domain_confusion"]
+    if not domain_cfg.get("enabled", False):
+        return cpu_state_dict(global_model), [{key: value.clone() for key, value in state.items()} for state in local_model_states]
+
+    adapted_global_states = []
+    adapted_local_states = []
+
+    for site_idx, (local_state, loader) in enumerate(zip(local_model_states, site_loaders)):
+        print(f"  - domain confusion site {site_idx + 1}/{len(site_loaders)}")
+        site_global_state, site_local_state = _train_domain_confusion_site(
+            global_model=global_model,
+            local_state=local_state,
+            loader=loader,
+            site_idx=site_idx,
+            device=device,
+            config=config,
+        )
+        adapted_global_states.append(site_global_state)
+        adapted_local_states.append(site_local_state)
+
+    weights = [1.0 / len(adapted_global_states)] * len(adapted_global_states)
+    domain_adaptive_state = _average_state_dicts(adapted_global_states, weights)
+    return domain_adaptive_state, adapted_local_states
+
+
+def run_training(config):
+    set_seed(int(config["train"]["seed"]))
+    device = choose_device(config["train"].get("device", "auto"))
+    output_dir = Path(config["experiment"]["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    dataset_bundle = build_dataset_bundle(config)
+    batch_size = int(config["train"]["batch_size"])
+    num_workers = int(config["train"]["num_workers"])
+    eval_splits = config["eval"].get("splits", ["on_site", "off_site"])
+    label_names = config["task"]["label_names"] if config["task"]["name"] == "eight_category" else ["abnormal"]
+    threshold = float(config["eval"].get("threshold", 0.5))
+
+    site_loaders = [
+        _build_dataloader(dataset, batch_size=batch_size, num_workers=num_workers, shuffle=True)
+        for dataset in dataset_bundle.site_train_sets
+    ]
+    eval_loaders = _build_eval_loaders(dataset_bundle, batch_size, num_workers, eval_splits)
+
+    global_model = build_model(config).to(device)
+    history = []
+    local_model_states = []
+
+    for round_idx in range(int(config["train"]["federated_rounds"])):
+        print(f"[Round {round_idx + 1}] start")
+        global_state = cpu_state_dict(global_model)
+        aggregated_local_states = []
+        local_model_states = []
+
+        for site_idx, loader in enumerate(site_loaders):
+            print(f"  - train local site {site_idx + 1}/{len(site_loaders)}")
+            local_model = _train_local_model(global_model, loader, device, config)
+            trained_state = cpu_state_dict(local_model)
+            local_model_states.append(trained_state)
+            private_state = _make_private_state(global_state, trained_state, config["privacy"])
+            aggregated_local_states.append(private_state)
+
+        weights = [1.0 / len(aggregated_local_states)] * len(aggregated_local_states)
+        averaged_state = _average_state_dicts(aggregated_local_states, weights)
+        global_model.load_state_dict(averaged_state)
+
+        round_metrics = {
+            split_name: _evaluate_classifier(global_model, loader, device, label_names, threshold)
+            for split_name, loader in eval_loaders.items()
+        }
+        history.append({"round": round_idx + 1, "global_metrics": round_metrics})
+        print(json.dumps({"round": round_idx + 1, "global_metrics": round_metrics}, indent=2, ensure_ascii=False))
+
+    domain_adaptive_state, adapted_local_states = _train_domain_confusion(
+        global_model,
+        local_model_states,
+        site_loaders,
+        device,
+        config,
+    )
+    domain_adaptive_model = build_model(config).to(device)
+    domain_adaptive_model.load_state_dict(domain_adaptive_state)
+    adapted_local_models = _instantiate_models_from_states(config, adapted_local_states, device)
+
+    final_metrics = {
+        "federated_global_cnn": _evaluate_model_over_splits(
+            config,
+            global_model,
+            eval_loaders,
+            device,
+            threshold,
+            label_names,
+        ),
+        "domain_adaptive_cnn": _evaluate_model_over_splits(
+            config,
+            domain_adaptive_model,
+            eval_loaders,
+            device,
+            threshold,
+            label_names,
+        ),
+        "local_cnns": {
+            f"site_{site_idx + 1}": _evaluate_model_over_splits(
+                config,
+                local_model,
+                eval_loaders,
+                device,
+                threshold,
+                label_names,
+            )
+            for site_idx, local_model in enumerate(adapted_local_models)
+        },
+    }
+
+    vote_cfg = config["domain_adaptation"].get("multi_expert", {})
+    if vote_cfg.get("enabled", False):
+        strategy = vote_cfg.get("strategy", "mean")
+        if strategy != "mean":
+            raise ValueError(f"Unsupported multi_expert vote strategy: {strategy}")
+        final_metrics["final_output_vote"] = _evaluate_equal_vote_over_splits(
+            config,
+            [domain_adaptive_model] + adapted_local_models,
+            eval_loaders,
+            device,
+            threshold,
+            label_names,
+        )
+
+    checkpoint_payload = {
+        "config": config,
+        "history": history,
+        "final_metrics": final_metrics,
+        "global_model_state": cpu_state_dict(global_model),
+        "domain_adaptive_state": domain_adaptive_state,
+        "domain_model_state": domain_adaptive_state,
+        "local_model_states": adapted_local_states,
+        "expert_states": adapted_local_states,
+    }
+    save_checkpoint(output_dir / "checkpoint_last.pt", checkpoint_payload)
+
+    with open(output_dir / "metrics_last.json", "w", encoding="utf-8") as handle:
+        json.dump(final_metrics, handle, indent=2, ensure_ascii=False)
+
+    return final_metrics
+
+
+def run_evaluation(config, checkpoint, csv_output_dir=None):
+    device = choose_device(config["train"].get("device", "auto"))
+    threshold = float(config["eval"].get("threshold", 0.5))
+    label_names = config["task"]["label_names"] if config["task"]["name"] == "eight_category" else ["abnormal"]
+    batch_size = int(config["train"]["batch_size"])
+    num_workers = int(config["train"]["num_workers"])
+    eval_splits = config["eval"].get("splits", ["on_site", "off_site"])
+    author_cfg = config["eval"].get("author_eval", {})
+    csv_output_dir = (
+        Path(csv_output_dir)
+        if csv_output_dir is not None
+        else Path(config["experiment"]["output_dir"]) / author_cfg.get("csv_dir", "prediction_csvs")
+    )
+
+    dataset_bundle = build_dataset_bundle(config)
+    eval_loaders = _build_eval_loaders(dataset_bundle, batch_size, num_workers, eval_splits)
+
+    global_model = build_model(config).to(device)
+    global_model.load_state_dict(checkpoint["global_model_state"])
+
+    domain_adaptive_state = checkpoint.get("domain_adaptive_state", checkpoint.get("domain_model_state"))
+    if domain_adaptive_state is None:
+        raise KeyError("Checkpoint is missing `domain_adaptive_state`.")
+    domain_adaptive_model = build_model(config).to(device)
+    domain_adaptive_model.load_state_dict(domain_adaptive_state)
+
+    local_model_states = checkpoint.get("local_model_states", checkpoint.get("expert_states", []))
+    adapted_local_models = _instantiate_models_from_states(config, local_model_states, device)
+
+    results = {
+        "federated_global_cnn": _evaluate_model_over_splits(
+            config,
+            global_model,
+            eval_loaders,
+            device,
+            threshold,
+            label_names,
+            csv_output_dir / "federated_global_cnn",
+        ),
+        "domain_adaptive_cnn": _evaluate_model_over_splits(
+            config,
+            domain_adaptive_model,
+            eval_loaders,
+            device,
+            threshold,
+            label_names,
+            csv_output_dir / "domain_adaptive_cnn",
+        ),
+        "local_cnns": {
+            f"site_{site_idx + 1}": _evaluate_model_over_splits(
+                config,
+                local_model,
+                eval_loaders,
+                device,
+                threshold,
+                label_names,
+                csv_output_dir / "local_cnns" / f"site_{site_idx + 1}",
+            )
+            for site_idx, local_model in enumerate(adapted_local_models)
+        },
+    }
+
+    vote_cfg = config["domain_adaptation"].get("multi_expert", {})
+    if vote_cfg.get("enabled", False):
+        strategy = vote_cfg.get("strategy", "mean")
+        if strategy != "mean":
+            raise ValueError(f"Unsupported multi_expert vote strategy: {strategy}")
+        results["final_output_vote"] = _evaluate_equal_vote_over_splits(
+            config,
+            [domain_adaptive_model] + adapted_local_models,
+            eval_loaders,
+            device,
+            threshold,
+            label_names,
+            csv_output_dir / "final_output_vote",
+        )
+
+    return results
