@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from copy import deepcopy
+import gc
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -182,8 +183,13 @@ def _average_output_blocks(output_blocks):
     }
 
 
-def _collect_equal_vote_outputs(models, loader, device):
-    return _average_output_blocks([_collect_classifier_outputs(model, loader, device) for model in models])
+def _release_model(model, device):
+    if model is None:
+        return
+    model.to("cpu")
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
 
 def _maybe_run_author_eval(config, split_name, outputs, csv_path=None):
@@ -288,9 +294,51 @@ def _evaluate_model_over_splits(
     return results
 
 
-def _evaluate_equal_vote_over_splits(
+def _build_model_from_state(config, model_state, device):
+    model = build_model(config)
+    model.load_state_dict(model_state)
+    model.to(device)
+    return model
+
+
+def _collect_outputs_for_state_over_splits(config, model_state, eval_loaders, device):
+    model = _build_model_from_state(config, model_state, device)
+    try:
+        return {
+            split_name: _collect_classifier_outputs(model, loader, device)
+            for split_name, loader in eval_loaders.items()
+        }
+    finally:
+        _release_model(model, device)
+
+
+def _evaluate_state_over_splits(
     config,
-    models,
+    model_state,
+    eval_loaders,
+    device,
+    threshold,
+    label_names,
+    author_eval_csv_path_resolver=None,
+):
+    outputs_by_split = _collect_outputs_for_state_over_splits(config, model_state, eval_loaders, device)
+    results = {}
+    for split_name, outputs in outputs_by_split.items():
+        csv_path = None if author_eval_csv_path_resolver is None else author_eval_csv_path_resolver(split_name)
+        results[split_name] = _build_metric_block(
+            config,
+            split_name,
+            outputs,
+            threshold,
+            label_names,
+            author_eval_csv_path=csv_path,
+        )
+    return results
+
+
+def _evaluate_equal_vote_from_states_over_splits(
+    config,
+    model_states,
     eval_loaders,
     device,
     threshold,
@@ -299,15 +347,21 @@ def _evaluate_equal_vote_over_splits(
 ):
     extra_fields = {
         "vote_strategy": "equal_mean",
-        "num_models": len(models),
+        "num_models": len(model_states),
     }
+    split_output_blocks = {split_name: [] for split_name in eval_loaders.keys()}
+    for model_state in model_states:
+        outputs_by_split = _collect_outputs_for_state_over_splits(config, model_state, eval_loaders, device)
+        for split_name, outputs in outputs_by_split.items():
+            split_output_blocks[split_name].append(outputs)
+
     results = {}
-    for split_name, loader in eval_loaders.items():
+    for split_name, output_blocks in split_output_blocks.items():
         csv_path = None if author_eval_csv_path_resolver is None else author_eval_csv_path_resolver(split_name)
         results[split_name] = _build_metric_block(
             config,
             split_name,
-            _collect_equal_vote_outputs(models, loader, device),
+            _average_output_blocks(output_blocks),
             threshold,
             label_names,
             author_eval_csv_path=csv_path,
@@ -444,16 +498,6 @@ def _average_state_dicts(state_dicts, weights):
     return averaged
 
 
-def _instantiate_models_from_states(config, model_states, device):
-    models = []
-    for state in model_states:
-        model = build_model(config)
-        model.load_state_dict(state)
-        model.to(device)
-        models.append(model)
-    return models
-
-
 def _train_domain_confusion_site(global_model, local_state, loader, site_idx, device, config):
     domain_cfg = config["domain_adaptation"]["domain_confusion"]
     site_global_model = deepcopy(global_model).to(device)
@@ -533,7 +577,12 @@ def _train_domain_confusion_site(global_model, local_state, loader, site_idx, de
                 dis=f"{discriminator_loss.item():.4f}",
             )
 
-    return cpu_state_dict(site_global_model), cpu_state_dict(site_local_model)
+    site_global_state = cpu_state_dict(site_global_model)
+    site_local_state = cpu_state_dict(site_local_model)
+    _release_model(site_global_model, device)
+    _release_model(site_local_model, device)
+    _release_model(discriminator, device)
+    return site_global_state, site_local_state
 
 
 def _train_domain_confusion(global_model, local_model_states, site_loaders, device, config, logger=None):
@@ -576,6 +625,7 @@ def run_training(config):
     try:
         dataset_bundle = build_dataset_bundle(config)
         batch_size = int(config["train"]["batch_size"])
+        eval_batch_size = int(config["eval"].get("batch_size", batch_size))
         num_workers = int(config["train"]["num_workers"])
         eval_splits = config["eval"].get("splits", ["on_site", "off_site"])
         label_names = config["task"]["label_names"] if config["task"]["name"] == "eight_category" else ["abnormal"]
@@ -585,7 +635,7 @@ def run_training(config):
             _build_dataloader(dataset, batch_size=batch_size, num_workers=num_workers, shuffle=True)
             for dataset in dataset_bundle.site_train_sets
         ]
-        eval_loaders = _build_eval_loaders(dataset_bundle, batch_size, num_workers, eval_splits)
+        eval_loaders = _build_eval_loaders(dataset_bundle, eval_batch_size, num_workers, eval_splits)
 
         global_model = build_model(config).to(device)
         history = []
@@ -606,6 +656,7 @@ def run_training(config):
                 train_logger.info(f"[Round {round_number}] train local site {site_idx + 1}/{len(site_loaders)}")
                 local_model = _train_local_model(global_model, loader, device, config)
                 trained_state = cpu_state_dict(local_model)
+                _release_model(local_model, device)
                 local_model_states.append(trained_state)
                 private_state = _make_private_state(global_state, trained_state, config["privacy"])
                 aggregated_local_states.append(private_state)
@@ -655,6 +706,7 @@ def run_training(config):
 
         best_global_model = build_model(config).to(device)
         best_global_model.load_state_dict(best_federated_global_state)
+        _release_model(global_model, device)
         train_logger.info(
             f"[Domain Confusion] 使用 Round {best_round} 的最佳 Federated Global 模型作为起点 "
             f"(Score={best_score:.4f}, Rule={best_score_rule})"
@@ -668,37 +720,35 @@ def run_training(config):
             config,
             logger=train_logger,
         )
-        domain_adaptive_model = build_model(config).to(device)
-        domain_adaptive_model.load_state_dict(domain_adaptive_state)
-        adapted_local_models = _instantiate_models_from_states(config, adapted_local_states, device)
+        _release_model(best_global_model, device)
 
         final_metrics = {
-            "federated_global_cnn": _evaluate_model_over_splits(
+            "federated_global_cnn": _evaluate_state_over_splits(
                 config,
-                best_global_model,
+                best_federated_global_state,
                 eval_loaders,
                 device,
                 threshold,
                 label_names,
             ),
-            "domain_adaptive_cnn": _evaluate_model_over_splits(
+            "domain_adaptive_cnn": _evaluate_state_over_splits(
                 config,
-                domain_adaptive_model,
+                domain_adaptive_state,
                 eval_loaders,
                 device,
                 threshold,
                 label_names,
             ),
             "local_cnns": {
-                f"site_{site_idx + 1}": _evaluate_model_over_splits(
+                f"site_{site_idx + 1}": _evaluate_state_over_splits(
                     config,
-                    local_model,
+                    local_state,
                     eval_loaders,
                     device,
                     threshold,
                     label_names,
                 )
-                for site_idx, local_model in enumerate(adapted_local_models)
+                for site_idx, local_state in enumerate(adapted_local_states)
             },
         }
 
@@ -707,9 +757,9 @@ def run_training(config):
             strategy = vote_cfg.get("strategy", "mean")
             if strategy != "mean":
                 raise ValueError(f"Unsupported multi_expert vote strategy: {strategy}")
-            final_metrics["final_output_vote"] = _evaluate_equal_vote_over_splits(
+            final_metrics["final_output_vote"] = _evaluate_equal_vote_from_states_over_splits(
                 config,
-                [domain_adaptive_model] + adapted_local_models,
+                [domain_adaptive_state] + adapted_local_states,
                 eval_loaders,
                 device,
                 threshold,
@@ -741,7 +791,7 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
     device = choose_device(config["train"].get("device", "auto"))
     threshold = float(config["eval"].get("threshold", 0.5))
     label_names = config["task"]["label_names"] if config["task"]["name"] == "eight_category" else ["abnormal"]
-    batch_size = int(config["train"]["batch_size"])
+    batch_size = int(config["eval"].get("batch_size", config["train"]["batch_size"]))
     num_workers = int(config["train"]["num_workers"])
     eval_splits = config["eval"].get("splits", ["on_site", "off_site"])
     author_cfg = config["eval"].get("author_eval", {})
@@ -754,22 +804,16 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
     dataset_bundle = build_dataset_bundle(config)
     eval_loaders = _build_eval_loaders(dataset_bundle, batch_size, num_workers, eval_splits)
 
-    global_model = build_model(config).to(device)
-    global_model.load_state_dict(checkpoint["global_model_state"])
-
     domain_adaptive_state = checkpoint.get("domain_adaptive_state", checkpoint.get("domain_model_state"))
     if domain_adaptive_state is None:
         raise KeyError("Checkpoint is missing `domain_adaptive_state`.")
-    domain_adaptive_model = build_model(config).to(device)
-    domain_adaptive_model.load_state_dict(domain_adaptive_state)
 
     local_model_states = checkpoint.get("local_model_states", checkpoint.get("expert_states", []))
-    adapted_local_models = _instantiate_models_from_states(config, local_model_states, device)
 
     results = {
-        "federated_global_cnn": _evaluate_model_over_splits(
+        "federated_global_cnn": _evaluate_state_over_splits(
             config,
-            global_model,
+            checkpoint["global_model_state"],
             eval_loaders,
             device,
             threshold,
@@ -780,9 +824,9 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
                 "federated_global_cnn",
             ),
         ),
-        "domain_adaptive_cnn": _evaluate_model_over_splits(
+        "domain_adaptive_cnn": _evaluate_state_over_splits(
             config,
-            domain_adaptive_model,
+            domain_adaptive_state,
             eval_loaders,
             device,
             threshold,
@@ -794,9 +838,9 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
             ),
         ),
         "local_cnns": {
-            f"site_{site_idx + 1}": _evaluate_model_over_splits(
+            f"site_{site_idx + 1}": _evaluate_state_over_splits(
                 config,
-                local_model,
+                local_state,
                 eval_loaders,
                 device,
                 threshold,
@@ -807,7 +851,7 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
                     f"local_cnn_site_{site_idx + 1}",
                 ),
             )
-            for site_idx, local_model in enumerate(adapted_local_models)
+            for site_idx, local_state in enumerate(local_model_states)
         },
     }
 
@@ -816,9 +860,9 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
         strategy = vote_cfg.get("strategy", "mean")
         if strategy != "mean":
             raise ValueError(f"Unsupported multi_expert vote strategy: {strategy}")
-        results["final_output_vote"] = _evaluate_equal_vote_over_splits(
+        results["final_output_vote"] = _evaluate_equal_vote_from_states_over_splits(
             config,
-            [domain_adaptive_model] + adapted_local_models,
+            [domain_adaptive_state] + local_model_states,
             eval_loaders,
             device,
             threshold,

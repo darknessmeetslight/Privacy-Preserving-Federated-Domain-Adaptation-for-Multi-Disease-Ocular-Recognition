@@ -37,7 +37,7 @@ train:
   seed: 42
   device: auto
   mixed_precision: true  # 混合精度训练；仅在 CUDA 上生效，可减少显存占用并提升训练速度
-  batch_size: 128
+  batch_size: 64
   num_workers: 8
   federated_rounds: 5  # 联邦训练总轮数
   local_epochs: 10
