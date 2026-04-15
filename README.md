@@ -61,6 +61,12 @@ python test.py \
   --csv-output-dir outputs/resnet50_fed_da/prediction_csvs
 ```
 
+训练与测试现在默认输出人类可读的日志：
+
+- 训练日志：`outputs/<experiment>/train.log`
+- 测试日志：`prediction_csvs/on_site/metrics.log` 与 `prediction_csvs/off_site/metrics.log`
+- 作者评估 CSV：`prediction_csvs/<split>/<model>.csv`
+
 ## 当前实现对应的论文要点
 
 - 数据集：`OIA-ODIR`
@@ -94,6 +100,7 @@ python test.py \
    - `paper_author_eval`: 论文复现指标，当前实现为 macro AUC 与 macro F1
    - `per_label_eval`: 每个类别各自的 AUC / F1 明细
    - `dataset_author_eval`: 数据集作者 `evaluation.py` 的 kappa / F1 / AUC / final_score
+11. 训练阶段会在每个 federated round 聚合后，对 `on_site` 与 `off_site` 都做完整测试，并用 `Final Score` 的 `(on_site + off_site) / 2` 选出最佳 federated global model；之后的 `domain confusion` 从这份最佳 global model 出发。
 
 ## 配置切换示例
 

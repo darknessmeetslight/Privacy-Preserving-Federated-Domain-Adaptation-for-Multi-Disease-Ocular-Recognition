@@ -1,5 +1,4 @@
 import argparse
-import json
 
 from src.training.federated import run_evaluation
 from src.utils.checkpoint import load_checkpoint
@@ -22,8 +21,7 @@ def main():
     args = parse_args()
     config = load_config(args.config)
     checkpoint = load_checkpoint(args.checkpoint, map_location="cpu")
-    metrics = run_evaluation(config, checkpoint, csv_output_dir=args.csv_output_dir)
-    print(json.dumps(metrics, indent=2, ensure_ascii=False))
+    run_evaluation(config, checkpoint, csv_output_dir=args.csv_output_dir)
 
 
 if __name__ == "__main__":

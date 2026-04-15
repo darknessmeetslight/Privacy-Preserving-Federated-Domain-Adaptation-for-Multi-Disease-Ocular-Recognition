@@ -1,5 +1,4 @@
 import argparse
-import json
 
 from src.training.federated import run_training
 from src.utils.config import load_config, save_config
@@ -15,8 +14,7 @@ def main():
     args = parse_args()
     config = load_config(args.config)
     save_config(config, f"{config['experiment']['output_dir']}/config_used.yaml")
-    metrics = run_training(config)
-    print(json.dumps(metrics, indent=2, ensure_ascii=False))
+    run_training(config)
 
 
 if __name__ == "__main__":
