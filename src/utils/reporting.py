@@ -74,26 +74,27 @@ def build_metric_lines(split_name, model_name, metric_block, prefix=None):
     header = "".join(header_parts)
 
     lines = [f"{header} {'-' * 48}"]
-    dataset_author_eval = metric_block.get("dataset_author_eval", {})
-    if dataset_author_eval.get("used", False):
+    author_eval = metric_block.get("author_eval", {})
+    if "final_score" in author_eval:
         lines.append(
-            f"{header} 数据集作者评估指标: "
-            f"Kappa={format_metric_value(dataset_author_eval.get('kappa'))} "
-            f"Official-F1={format_metric_value(dataset_author_eval.get('f1'))} "
-            f"AUC={format_metric_value(dataset_author_eval.get('auc'))} "
-            f"Final Score={format_metric_value(dataset_author_eval.get('final_score'))}"
+            f"{header} 论文作者评估指标："
+            f"Kappa={format_metric_value(author_eval.get('kappa'))} "
+            f"Official-F1={format_metric_value(author_eval.get('official_f1'))} "
+            f"AUC={format_metric_value(author_eval.get('auc'))} "
+            f"Final Score={format_metric_value(author_eval.get('final_score'))}"
         )
     else:
         lines.append(
-            f"{header} 数据集作者评估指标: 未启用/不适用 "
-            f"(reason={dataset_author_eval.get('reason', 'unknown')})"
+            f"{header} 论文作者评估指标："
+            f"F1={format_metric_value(author_eval.get('f1'))} "
+            f"AUC={format_metric_value(author_eval.get('auc'))}"
         )
 
-    paper_eval = metric_block.get("paper_author_eval", {})
+    macro_eval = metric_block.get("macro_eval", {})
     lines.append(
-        f"{header} 论文作者复现指标: "
-        f"Macro-AUC={format_metric_value(paper_eval.get('macro_auc'))} "
-        f"Macro-F1={format_metric_value(paper_eval.get('macro_f1'))}"
+        f"{header} 类别平均："
+        f"Macro-AUC={format_metric_value(macro_eval.get('macro_auc'))} "
+        f"Macro-F1={format_metric_value(macro_eval.get('macro_f1'))}"
     )
 
     per_label_eval = metric_block.get("per_label_eval", {})

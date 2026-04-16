@@ -3,7 +3,7 @@ experiment:
   output_dir: outputs/binocular_8category_resnet50
 
 data:
-  dataset_root: /home/a/datasets/OIA-ODIR
+  dataset_root: /home/chifujin/datasets/OIA-ODIR
   image_size: 224
   input_mode: binocular
   site_split:
@@ -35,10 +35,10 @@ model:
 
 train:
   seed: 42
-  device: auto
+  device: cuda:1
   mixed_precision: true  # 混合精度训练；仅在 CUDA 上生效，可减少显存占用并提升训练速度
   batch_size: 64
-  num_workers: 8
+  num_workers: 4
   federated_rounds: 5  # 联邦训练总轮数
   local_epochs: 10
   optimizer:
@@ -70,11 +70,7 @@ domain_adaptation:
     strategy: mean  # 1个 domain adaptive CNN + 5个 local CNN，等权平均投票
 
 eval:
-  threshold: 0.5  # 二分类概率阈值；大于等于该值判为正类
+  threshold: 0.5  # 二分类概率阈值；大于该值判为正类，与 ODIR 官方评估保持一致
   splits:
     - on_site  # 评估 on-site test set
     - off_site  # 评估 off-site test set
-  author_eval:
-    enabled: true  # 是否额外调用数据集作者提供的 evaluation.py 做官方风格评估
-    csv_dir: prediction_csvs  # 生成的预测 CSV 保存目录名
-    monocular_aggregation: mean  # 单眼模式下，把同一病人的左右眼预测如何聚合成 patient-level 结果；mean 表示取平均

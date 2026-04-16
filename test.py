@@ -12,7 +12,7 @@ def parse_args():
     parser.add_argument(
         "--csv-output-dir",
         default=None,
-        help="Directory used to save generated prediction csv files for author evaluation.",
+        help="Directory used to save generated prediction CSV files.",
     )
     return parser.parse_args()
 

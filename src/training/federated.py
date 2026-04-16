@@ -2,7 +2,6 @@ from contextlib import nullcontext
 from copy import deepcopy
 import gc
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -13,10 +12,10 @@ from tqdm import tqdm
 from src.data.odir import build_dataset_bundle
 from src.models.backbone import build_model
 from src.models.domain_adaptation import DomainDiscriminator, gradient_reverse
-from src.utils.author_eval import load_ground_truth_ids, run_author_evaluation, write_author_submission_csv
 from src.utils.checkpoint import cpu_state_dict, save_checkpoint
 from src.utils.common import choose_device, clone_state_dict, move_batch_to_device
 from src.utils.metrics import compute_metrics
+from src.utils.prediction_csv import write_prediction_csv
 from src.utils.reporting import RunLogger, build_metric_lines, emit_lines
 from src.utils.seed import set_seed
 
@@ -192,80 +191,34 @@ def _release_model(model, device):
         torch.cuda.empty_cache()
 
 
-def _maybe_run_author_eval(config, split_name, outputs, csv_path=None):
-    author_cfg = config["eval"].get("author_eval", {})
-    if not author_cfg.get("enabled", False):
-        return {
-            "used": False,
-            "reason": "disabled_in_config",
-        }
-
-    if config["task"]["name"] != "eight_category":
-        return {
-            "used": False,
-            "reason": "only_supports_8_category",
-        }
-
-    try:
-        gt_ids = load_ground_truth_ids(config["data"]["dataset_root"], split_name)
-    except Exception as exc:
-        raise RuntimeError(
-            "Failed to load author evaluation dependencies. "
-            "Please install them first with: `uv pip install xlrd==1.2.0 scikit-learn numpy`."
-        ) from exc
-
-    if csv_path is None:
-        with TemporaryDirectory() as tmp_dir:
-            temp_csv_path = Path(tmp_dir) / f"{split_name}.csv"
-            write_author_submission_csv(
-                csv_path=temp_csv_path,
-                gt_ids=gt_ids,
-                patient_ids=outputs["patient_ids"],
-                probabilities=outputs["y_prob"],
-                aggregation=author_cfg.get("monocular_aggregation", "mean"),
-            )
-            result = run_author_evaluation(
-                dataset_root=config["data"]["dataset_root"],
-                split_name=split_name,
-                csv_path=temp_csv_path,
-            )
-        result["prediction_csv"] = None
-        return result
-
-    csv_path = Path(csv_path)
-    write_author_submission_csv(
-        csv_path=csv_path,
-        gt_ids=gt_ids,
-        patient_ids=outputs["patient_ids"],
-        probabilities=outputs["y_prob"],
-        aggregation=author_cfg.get("monocular_aggregation", "mean"),
-    )
-    return run_author_evaluation(
-        dataset_root=config["data"]["dataset_root"],
-        split_name=split_name,
-        csv_path=csv_path,
-    )
-
-
 def _evaluation_scope(config):
     if config["data"]["input_mode"] == "monocular":
         return "single_eye_sample_level"
     return "binocular_patient_level"
 
 
-def _build_metric_block(config, split_name, outputs, threshold, label_names, author_eval_csv_path=None, extra_fields=None):
-    paper_metrics = compute_metrics(
+def _build_metric_block(config, split_name, outputs, threshold, label_names, prediction_csv_path=None, extra_fields=None):
+    metric_suite = compute_metrics(
         outputs["y_true"],
         outputs["y_prob"],
         threshold=threshold,
         label_names=label_names,
     )
     metric_block = {
-        "dataset_author_eval": _maybe_run_author_eval(config, split_name, outputs, author_eval_csv_path),
-        "paper_author_eval": paper_metrics["paper_author_eval"],
-        "per_label_eval": paper_metrics["per_label_eval"],
+        "author_eval": metric_suite["author_eval"],
+        "macro_eval": metric_suite["macro_eval"],
+        "per_label_eval": metric_suite["per_label_eval"],
         "evaluation_scope": _evaluation_scope(config),
     }
+    if prediction_csv_path is not None:
+        metric_block["prediction_csv"] = str(
+            write_prediction_csv(
+                prediction_csv_path,
+                outputs["sample_ids"],
+                outputs["y_prob"],
+                label_names,
+            )
+        )
     if extra_fields:
         metric_block.update(extra_fields)
     return metric_block
@@ -278,18 +231,18 @@ def _evaluate_model_over_splits(
     device,
     threshold,
     label_names,
-    author_eval_csv_path_resolver=None,
+    prediction_csv_path_resolver=None,
 ):
     results = {}
     for split_name, loader in eval_loaders.items():
-        csv_path = None if author_eval_csv_path_resolver is None else author_eval_csv_path_resolver(split_name)
+        csv_path = None if prediction_csv_path_resolver is None else prediction_csv_path_resolver(split_name)
         results[split_name] = _build_metric_block(
             config,
             split_name,
             _collect_classifier_outputs(model, loader, device),
             threshold,
             label_names,
-            author_eval_csv_path=csv_path,
+            prediction_csv_path=csv_path,
         )
     return results
 
@@ -319,19 +272,19 @@ def _evaluate_state_over_splits(
     device,
     threshold,
     label_names,
-    author_eval_csv_path_resolver=None,
+    prediction_csv_path_resolver=None,
 ):
     outputs_by_split = _collect_outputs_for_state_over_splits(config, model_state, eval_loaders, device)
     results = {}
     for split_name, outputs in outputs_by_split.items():
-        csv_path = None if author_eval_csv_path_resolver is None else author_eval_csv_path_resolver(split_name)
+        csv_path = None if prediction_csv_path_resolver is None else prediction_csv_path_resolver(split_name)
         results[split_name] = _build_metric_block(
             config,
             split_name,
             outputs,
             threshold,
             label_names,
-            author_eval_csv_path=csv_path,
+            prediction_csv_path=csv_path,
         )
     return results
 
@@ -343,7 +296,7 @@ def _evaluate_equal_vote_from_states_over_splits(
     device,
     threshold,
     label_names,
-    author_eval_csv_path_resolver=None,
+    prediction_csv_path_resolver=None,
 ):
     extra_fields = {
         "vote_strategy": "equal_mean",
@@ -357,14 +310,14 @@ def _evaluate_equal_vote_from_states_over_splits(
 
     results = {}
     for split_name, output_blocks in split_output_blocks.items():
-        csv_path = None if author_eval_csv_path_resolver is None else author_eval_csv_path_resolver(split_name)
+        csv_path = None if prediction_csv_path_resolver is None else prediction_csv_path_resolver(split_name)
         results[split_name] = _build_metric_block(
             config,
             split_name,
             _average_output_blocks(output_blocks),
             threshold,
             label_names,
-            author_eval_csv_path=csv_path,
+            prediction_csv_path=csv_path,
             extra_fields=extra_fields,
         )
     return results
@@ -418,8 +371,8 @@ def _selection_score_from_split_metrics(split_metrics):
         metric_block = split_metrics.get(split_name)
         if metric_block is None:
             continue
-        author_eval = metric_block.get("dataset_author_eval", {})
-        if author_eval.get("used", False) and "final_score" in author_eval:
+        author_eval = metric_block.get("author_eval", {})
+        if "final_score" in author_eval:
             official_scores.append(float(author_eval["final_score"]))
 
     if official_scores:
@@ -427,7 +380,7 @@ def _selection_score_from_split_metrics(split_metrics):
 
     fallback_scores = []
     for metric_block in split_metrics.values():
-        fallback_scores.append(float(metric_block["paper_author_eval"]["macro_f1"]))
+        fallback_scores.append(float(metric_block["macro_eval"]["macro_f1"]))
     if fallback_scores:
         return float(np.mean(fallback_scores)), "mean(macro_f1)"
 
@@ -794,11 +747,10 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
     batch_size = int(config["eval"].get("batch_size", config["train"]["batch_size"]))
     num_workers = int(config["train"]["num_workers"])
     eval_splits = config["eval"].get("splits", ["on_site", "off_site"])
-    author_cfg = config["eval"].get("author_eval", {})
     csv_output_dir = (
         Path(csv_output_dir)
         if csv_output_dir is not None
-        else Path(config["experiment"]["output_dir"]) / author_cfg.get("csv_dir", "prediction_csvs")
+        else Path(config["experiment"]["output_dir"]) / "prediction_csvs"
     )
 
     dataset_bundle = build_dataset_bundle(config)
@@ -818,7 +770,7 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
             device,
             threshold,
             label_names,
-            author_eval_csv_path_resolver=lambda split_name: _model_csv_path(
+            prediction_csv_path_resolver=lambda split_name: _model_csv_path(
                 csv_output_dir,
                 split_name,
                 "federated_global_cnn",
@@ -831,7 +783,7 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
             device,
             threshold,
             label_names,
-            author_eval_csv_path_resolver=lambda split_name: _model_csv_path(
+            prediction_csv_path_resolver=lambda split_name: _model_csv_path(
                 csv_output_dir,
                 split_name,
                 "domain_adaptive_cnn",
@@ -845,7 +797,7 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
                 device,
                 threshold,
                 label_names,
-                author_eval_csv_path_resolver=lambda split_name, site_idx=site_idx: _model_csv_path(
+                prediction_csv_path_resolver=lambda split_name, site_idx=site_idx: _model_csv_path(
                     csv_output_dir,
                     split_name,
                     f"local_cnn_site_{site_idx + 1}",
@@ -867,7 +819,7 @@ def run_evaluation(config, checkpoint, csv_output_dir=None):
             device,
             threshold,
             label_names,
-            author_eval_csv_path_resolver=lambda split_name: _model_csv_path(
+            prediction_csv_path_resolver=lambda split_name: _model_csv_path(
                 csv_output_dir,
                 split_name,
                 "final_output_vote",

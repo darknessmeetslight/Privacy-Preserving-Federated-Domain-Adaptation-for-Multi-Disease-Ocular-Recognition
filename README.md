@@ -1,6 +1,6 @@
 # Privacy-Preserving Federated Learning With Domain Adaptation
 
-这是一个基于论文《Privacy-Preserving Federated Learning With Domain Adaptation for Multi-Disease Ocular Disease Recognition》的可配置 PyTorch 复现骨架，默认使用 `ResNet50` 作为识别骨干。
+本仓库是对论文《Privacy-Preserving Federated Learning With Domain Adaptation for Multi-Disease Ocular Disease Recognition》的一个复现代码
 
 ## 目录
 
@@ -16,17 +16,18 @@
 ## 安装
 
 ```bash
-uv venv
+uv sync
 source .venv/bin/activate
-uv pip install -r requirements.txt
 ```
+
+`uv.lock` 已锁定完整依赖版本；PyTorch 固定为 CUDA 12.4 对应的 `torch==2.6.0+cu124` 与 `torchvision==0.21.0+cu124`。
 
 ## 使用
 
 先检查数据集与 5-site 划分：
 
 ```bash
-python tools/inspect_dataset.py --config configs/resnet50_fed_da.yaml
+python tools/inspect_dataset.py --config configs/binocular_8category_resnet50.yaml
 ```
 
 默认按 OIA-ODIR 官方目录读取数据：
@@ -39,33 +40,34 @@ python tools/inspect_dataset.py --config configs/resnet50_fed_da.yaml
 
 - `binocular` 模式固定使用官方 xlsx 中的 patient-level 标签
 - `monocular` 模式固定使用 `Single-eye label/*.csv` 中的 eye-level 标签
+- `Single-eye label/*.csv` 是从官方 xlsx 中提取出来的标签
 
 开始训练：
 
 ```bash
-python train.py --config configs/resnet50_fed_da.yaml
+python train.py --config configs/binocular_8category_resnet50.yaml
 ```
 
 测试 checkpoint：
 
 ```bash
-python test.py --config configs/resnet50_fed_da.yaml --checkpoint outputs/resnet50_fed_da/checkpoint_last.pt
+python test.py --config configs/binocular_8category_resnet50.yaml --checkpoint outputs/binocular_8category_resnet50/checkpoint_last.pt
 ```
 
-如果要同时导出提交格式 CSV，并调用作者提供的 [evaluation.py](/home/a/project/Privacy_Preserving_Federated_Learning/evaluation.py)：
+如果要指定预测 CSV 的输出目录：
 
 ```bash
 python test.py \
-  --config configs/resnet50_fed_da.yaml \
-  --checkpoint outputs/resnet50_fed_da/checkpoint_last.pt \
-  --csv-output-dir outputs/resnet50_fed_da/prediction_csvs
+  --config configs/binocular_8category_resnet50.yaml \
+  --checkpoint outputs/binocular_8category_resnet50/checkpoint_last.pt \
+  --csv-output-dir outputs/binocular_8category_resnet50/prediction_csvs
 ```
 
 训练与测试现在默认输出人类可读的日志：
 
 - 训练日志：`outputs/<experiment>/train.log`
 - 测试日志：`prediction_csvs/on_site/metrics.log` 与 `prediction_csvs/off_site/metrics.log`
-- 作者评估 CSV：`prediction_csvs/<split>/<model>.csv`
+- 预测 CSV：`prediction_csvs/<split>/<model>.csv`
 
 ## 当前实现对应的论文要点
 
@@ -90,17 +92,14 @@ python test.py \
 5. `monocular` 模式只读取 `Single-eye label/*.csv`，`binocular` 模式只读取官方 xlsx，二者完全分开，避免标签层级混用。
 6. `domain confusion` 阶段当前按你和作者确认后的理解实现：每个 site 上会同时更新该 site 的 `local CNN` 与一份下发过去的 `global CNN` 副本；随后把 5 份更新后的 global 副本再平均，得到唯一的 `domain adaptive CNN`。
 7. `multi-expert learning` 当前按固定投票实现，不额外训练新网络：最终输出由 `1 个 domain adaptive CNN + 5 个 local CNN` 做等权平均。
-8. monocular 模式默认不启用数据集作者评估；如果手动打开，这里会先把同一 patient 的左右眼预测按 `mean` 聚合，再生成 patient-level CSV。
-9. 测试结果里会分开展示这些块：
+8. 论文作者确认采用 ODIR 官方评估方式；八分类时统一输出 `Kappa`、`Official-F1`、`AUC`、`Final Score`，并同时输出类别平均与各类别的 `AUC/F1`。
+9. `monocular` 模式使用 `Single-eye label/*.csv` 的 eye-level 真值，直接按单眼样本预测计算指标，不再把同一 patient 的左右眼结果聚合为病例级结果。
+10. 测试结果里会分开展示这些块：
    - `federated_global_cnn`: 联邦平均得到的全局模型
    - `domain_adaptive_cnn`: 经过 domain confusion 后再聚合得到的全局模型
    - `local_cnns/site_i`: 每个 site 对应的 local 模型
    - `final_output_vote`: 上述 6 个模型的等权平均投票
-10. 指标内部仍会再分开展示三块内容：
-   - `paper_author_eval`: 论文复现指标，当前实现为 macro AUC 与 macro F1
-   - `per_label_eval`: 每个类别各自的 AUC / F1 明细
-   - `dataset_author_eval`: 数据集作者 `evaluation.py` 的 kappa / F1 / AUC / final_score
-11. 训练阶段会在每个 federated round 聚合后，对 `on_site` 与 `off_site` 都做完整测试，并用 `Final Score` 的 `(on_site + off_site) / 2` 选出最佳 federated global model；之后的 `domain confusion` 从这份最佳 global model 出发。
+11. 训练阶段会在每个 federated round 聚合后，对 `on_site` 与 `off_site` 都做完整测试；八分类用 `Final Score` 的 `(on_site + off_site) / 2` 选出最佳 federated global model，双类别用 `Macro-F1` 的均值选优；之后的 `domain confusion` 从这份最佳 global model 出发。
 
 ## 配置切换示例
 

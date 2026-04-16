@@ -3,7 +3,7 @@ experiment:
   output_dir: outputs/binocular_2category_resnet50
 
 data:
-  dataset_root: /home/a/datasets/OIA-ODIR
+  dataset_root: /home/chifujin/datasets/OIA-ODIR
   image_size: 224
   input_mode: binocular
   site_split:
@@ -11,8 +11,8 @@ data:
     seed: 42
     shuffle: true
   augment:
-    random_horizontal_flip: false
-    color_jitter: false
+    random_horizontal_flip: true
+    color_jitter: true
 
 task:
   name: two_category
@@ -24,16 +24,16 @@ model:
   pretrained: true
   fusion: concat
   outer_dim: 128
-  dropout: 0.0
+  dropout: 0.1
 
 train:
   seed: 42
-  device: auto
+  device: cuda:0
   mixed_precision: true
-  batch_size: 8
+  batch_size: 64
   num_workers: 4
   federated_rounds: 5
-  local_epochs: 1
+  local_epochs: 10
   optimizer:
     name: adamw
     lr: 0.0001
@@ -49,7 +49,7 @@ privacy:
 domain_adaptation:
   domain_confusion:
     enabled: true
-    epochs: 2
+    epochs: 5
     hidden_dim: 512
     grl_lambda: 1.0
     lambda_cls: 1.0
@@ -67,7 +67,3 @@ eval:
   splits:
     - on_site
     - off_site
-  author_eval:
-    enabled: false
-    csv_dir: prediction_csvs
-    monocular_aggregation: mean
