@@ -27,7 +27,7 @@ source .venv/bin/activate
 先检查数据集与 5-site 划分：
 
 ```bash
-python tools/inspect_dataset.py --config configs/binocular_8category_resnet50.yaml
+python tools/inspect_dataset.py --config configs/binocular_8category_patient_author_metric_resnet50.yaml
 ```
 
 默认按 OIA-ODIR 官方目录读取数据：
@@ -40,27 +40,27 @@ python tools/inspect_dataset.py --config configs/binocular_8category_resnet50.ya
 
 - `binocular` 模式固定使用官方 xlsx 中的 patient-level 标签
 - `monocular` 模式固定使用 `Single-eye label/*.csv` 中的 eye-level 标签
-- `Single-eye label/*.csv` 是从官方 xlsx 中提取出来的标签
+- `Single-eye label/*.csv` 是从官方 xlsx 中提取出来的单眼类别标签
 
 开始训练：
 
 ```bash
-python train.py --config configs/binocular_8category_resnet50.yaml
+python train.py --config configs/binocular_8category_patient_author_metric_resnet50.yaml
 ```
 
 测试 checkpoint：
 
 ```bash
-python test.py --config configs/binocular_8category_resnet50.yaml --checkpoint outputs/binocular_8category_resnet50/checkpoint_last.pt
+python test.py --config configs/binocular_8category_patient_author_metric_resnet50.yaml --checkpoint outputs/binocular_8category_patient_author_metric_resnet50/checkpoint_last.pt
 ```
 
 如果要指定预测 CSV 的输出目录：
 
 ```bash
 python test.py \
-  --config configs/binocular_8category_resnet50.yaml \
-  --checkpoint outputs/binocular_8category_resnet50/checkpoint_last.pt \
-  --csv-output-dir outputs/binocular_8category_resnet50/prediction_csvs
+  --config configs/binocular_8category_patient_author_metric_resnet50.yaml \
+  --checkpoint outputs/binocular_8category_patient_author_metric_resnet50/checkpoint_last.pt \
+  --csv-output-dir outputs/binocular_8category_patient_author_metric_resnet50/prediction_csvs
 ```
 
 训练与测试现在默认输出人类可读的日志：
@@ -68,6 +68,32 @@ python test.py \
 - 训练日志：`outputs/<experiment>/train.log`
 - 测试日志：`prediction_csvs/on_site/metrics.log` 与 `prediction_csvs/off_site/metrics.log`
 - 预测 CSV：`prediction_csvs/<split>/<model>.csv`
+
+## 七个实验与指标
+
+本项目提供七个默认实验配置：
+
+| 配置 | 输入层级 | 任务 | 标签来源 | 指标计算 |
+| --- | --- | --- | --- | --- |
+| `configs/binocular_8category_patient_author_metric_resnet50.yaml` | 双眼病例级 | 八类别 | 官方 xlsx 的 patient-level 标签 | 使用论文作者计算指标方法：`Kappa`、`Official-F1`、`AUC`、`Final Score`，同时输出类别平均和各类别 `AUC/F1` |
+| `configs/monocular_8category_author_metric_resnet50.yaml` | 单眼样本级 | 八类别 | `Single-eye label/*.csv` 的 eye-level 标签 | 使用论文作者计算指标方法，但直接在单眼样本上计算，不把同一 patient 的左右眼预测聚合 |
+| `configs/binocular_2category_resnet50.yaml` | 双眼病例级 | 双类别 | 官方 xlsx 标签转换出的 `abnormal` | 只计算 `F1` 和 `AUC`，同时输出类别平均和 `abnormal` 类别的 `AUC/F1` |
+| `configs/monocular_2category_resnet50.yaml` | 单眼样本级 | 双类别 | `Single-eye label/*.csv` 标签转换出的 `abnormal` | 只计算 `F1` 和 `AUC`，同时输出类别平均和 `abnormal` 类别的 `AUC/F1` |
+| `configs/monocular_8category_patient_author_metric_resnet50.yaml` | 单眼聚合到病例级 | 八类别 | `Single-eye label/*.csv` 的 eye-level 标签聚合成 patient-level 标签 | 先按左右眼概率聚合成病例级，再使用论文作者计算指标方法 |
+| `configs/binocular_2category_patient_author_metric_resnet50.yaml` | 双眼病例级 | 双类别 | 官方 xlsx 标签转换出的 `normal/abnormal` | 将双分类整理成 `normal/abnormal` 两列，再使用论文作者计算指标方法 |
+| `configs/monocular_2category_patient_author_metric_resnet50.yaml` | 单眼聚合到病例级 | 双类别 | `Single-eye label/*.csv` 标签聚合成 patient-level `normal/abnormal` | 先按左右眼概率聚合成病例级，再整理成 `normal/abnormal` 两列并使用论文作者计算指标方法 |
+
+八类别实验的论文作者计算指标方法会把 `N, D, G, C, A, H, M, O` 八个标签整体展开后计算 `Kappa`、`Official-F1` 和 `AUC`，并用三者平均得到 `Final Score`。此外还会逐类别计算 `AUC/F1`，再给出类别平均 `Macro-AUC/Macro-F1`。
+
+默认单眼实验不会做病例级聚合。每张单眼图像都有自己的真实标签，评估时直接使用该单眼样本的预测和真实标签计算上述指标。启用 `eval.aggregate_monocular_to_patient: true` 时，测试阶段会按 `id_left` / `id_right` 配对左右眼，把单眼结果聚合成病例级后再计算指标；如果某个病例左右眼不匹配，则该病例不参与计算。
+
+默认双类别实验不使用八类别的 `Kappa` 和 `Final Score`。`abnormal` 的定义是：只要八类别标签中除 `N` 以外任意疾病类为阳性，就视为 `abnormal=1`；否则为 `0`。
+
+启用 `eval.use_author_metric_for_binary: true` 时，双类别会被整理成 `normal/abnormal` 两列，再使用论文作者计算指标方法输出 `Kappa`、`Official-F1`、`AUC`、`Final Score`。未启用时，双类别只输出 `F1` 和 `AUC`。
+
+单眼聚合使用概率方式：`N` 类使用左右眼正常概率相乘，疾病类或 `abnormal` 使用概率 OR，即 `1 - (1 - p_left) * (1 - p_right)`。聚合后导出的预测 CSV 是病例级 CSV。
+
+后面三个实验只改变评估口径，不改变模型训练方式。`monocular_8category_patient_author_metric_resnet50` 和 `monocular_2category_patient_author_metric_resnet50` 因为需要把单眼预测聚合成病例级结果，所以开启 `eval.aggregate_monocular_to_patient: true`。`binocular_2category_patient_author_metric_resnet50` 和 `monocular_2category_patient_author_metric_resnet50` 因为需要把双类别的 `abnormal` 输出整理成 `normal/abnormal` 两列，再使用论文作者计算指标方法，所以开启 `eval.use_author_metric_for_binary: true`。
 
 ## 当前实现对应的论文要点
 
@@ -92,14 +118,14 @@ python test.py \
 5. `monocular` 模式只读取 `Single-eye label/*.csv`，`binocular` 模式只读取官方 xlsx，二者完全分开，避免标签层级混用。
 6. `domain confusion` 阶段当前按你和作者确认后的理解实现：每个 site 上会同时更新该 site 的 `local CNN` 与一份下发过去的 `global CNN` 副本；随后把 5 份更新后的 global 副本再平均，得到唯一的 `domain adaptive CNN`。
 7. `multi-expert learning` 当前按固定投票实现，不额外训练新网络：最终输出由 `1 个 domain adaptive CNN + 5 个 local CNN` 做等权平均。
-8. 论文作者确认采用 ODIR 官方评估方式；八分类时统一输出 `Kappa`、`Official-F1`、`AUC`、`Final Score`，并同时输出类别平均与各类别的 `AUC/F1`。
-9. `monocular` 模式使用 `Single-eye label/*.csv` 的 eye-level 真值，直接按单眼样本预测计算指标，不再把同一 patient 的左右眼结果聚合为病例级结果。
+8. 八分类时使用论文作者计算指标方法，统一输出 `Kappa`、`Official-F1`、`AUC`、`Final Score`，并同时输出类别平均与各类别的 `AUC/F1`。
+9. `monocular` 模式默认使用 `Single-eye label/*.csv` 的 eye-level 真值直接计算指标；如果启用 `eval.aggregate_monocular_to_patient`，则先把左右眼结果聚合成病例级再计算指标。
 10. 测试结果里会分开展示这些块：
    - `federated_global_cnn`: 联邦平均得到的全局模型
    - `domain_adaptive_cnn`: 经过 domain confusion 后再聚合得到的全局模型
    - `local_cnns/site_i`: 每个 site 对应的 local 模型
    - `final_output_vote`: 上述 6 个模型的等权平均投票
-11. 训练阶段会在每个 federated round 聚合后，对 `on_site` 与 `off_site` 都做完整测试；八分类用 `Final Score` 的 `(on_site + off_site) / 2` 选出最佳 federated global model，双类别用 `Macro-F1` 的均值选优；之后的 `domain confusion` 从这份最佳 global model 出发。
+11. 训练阶段会在每个 federated round 聚合后，对 `on_site` 与 `off_site` 都做完整测试；有 `Final Score` 的配置用 `Final Score` 的 `(on_site + off_site) / 2` 选出最佳 federated global model，否则用 `Macro-F1` 的均值选优；之后的 `domain confusion` 从这份最佳 global model 出发。
 
 ## 配置切换示例
 
@@ -107,6 +133,9 @@ python test.py \
 - `task.name`: `eight_category` / `two_category`
 - `model.fusion`: `concat` / `sum` / `mul` / `outer`
 - `privacy.enabled`: `true` / `false`
+- `eval.threshold`: 二分类概率阈值；大于该值判为正类
+- `eval.use_author_metric_for_binary`: 双类别是否整理成 `normal/abnormal` 两列并使用论文作者计算指标方法
+- `eval.aggregate_monocular_to_patient`: 单眼评估时是否把左右眼聚合成病例级后再计算指标
 - `train.mixed_precision`: `true` / `false`，默认 `true`，仅在 CUDA 上生效
 - `domain_adaptation.domain_confusion.enabled`: `true` / `false`
 - `domain_adaptation.multi_expert.enabled`: `true` / `false`

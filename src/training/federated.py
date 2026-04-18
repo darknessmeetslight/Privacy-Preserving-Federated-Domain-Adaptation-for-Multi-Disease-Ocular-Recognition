@@ -182,6 +182,122 @@ def _average_output_blocks(output_blocks):
     }
 
 
+def _eye_side_from_sample_id(sample_id):
+    normalized = Path(str(sample_id)).stem.lower()
+    if normalized.endswith("_left") or "_left_" in normalized:
+        return "left"
+    if normalized.endswith("_right") or "_right_" in normalized:
+        return "right"
+    return None
+
+
+def _aggregate_pair_labels(left_labels, right_labels):
+    if left_labels.shape[0] == 1:
+        return np.asarray([int(bool(left_labels[0]) or bool(right_labels[0]))], dtype=np.int64)
+
+    aggregated = np.zeros_like(left_labels, dtype=np.int64)
+    aggregated[0] = int(bool(left_labels[0]) and bool(right_labels[0]))
+    aggregated[1:] = np.logical_or(left_labels[1:].astype(bool), right_labels[1:].astype(bool)).astype(np.int64)
+    return aggregated
+
+
+def _aggregate_pair_probabilities(left_probabilities, right_probabilities):
+    if left_probabilities.shape[0] == 1:
+        abnormal = 1.0 - (1.0 - left_probabilities[0]) * (1.0 - right_probabilities[0])
+        return np.asarray([abnormal], dtype=np.float64)
+
+    aggregated = np.zeros_like(left_probabilities, dtype=np.float64)
+    aggregated[0] = left_probabilities[0] * right_probabilities[0]
+    aggregated[1:] = 1.0 - (1.0 - left_probabilities[1:]) * (1.0 - right_probabilities[1:])
+    return aggregated
+
+
+def _aggregate_monocular_outputs_to_patient(outputs):
+    patient_order = []
+    grouped_indices = {}
+    for index, (sample_id, patient_id) in enumerate(zip(outputs["sample_ids"], outputs["patient_ids"])):
+        side = _eye_side_from_sample_id(sample_id)
+        if side is None:
+            continue
+        if patient_id not in grouped_indices:
+            patient_order.append(patient_id)
+            grouped_indices[patient_id] = {"left": [], "right": []}
+        grouped_indices[patient_id][side].append(index)
+
+    aggregated_sample_ids = []
+    aggregated_patient_ids = []
+    aggregated_labels = []
+    aggregated_probabilities = []
+    dropped_patient_ids = []
+
+    for patient_id in patient_order:
+        side_indices = grouped_indices[patient_id]
+        if len(side_indices["left"]) != 1 or len(side_indices["right"]) != 1:
+            dropped_patient_ids.append(patient_id)
+            continue
+
+        left_index = side_indices["left"][0]
+        right_index = side_indices["right"][0]
+        aggregated_sample_ids.append(patient_id)
+        aggregated_patient_ids.append(patient_id)
+        aggregated_labels.append(
+            _aggregate_pair_labels(outputs["y_true"][left_index], outputs["y_true"][right_index])
+        )
+        aggregated_probabilities.append(
+            _aggregate_pair_probabilities(outputs["y_prob"][left_index], outputs["y_prob"][right_index])
+        )
+
+    if not aggregated_sample_ids:
+        raise ValueError("No matched left/right monocular pairs were available for patient-level aggregation.")
+
+    return {
+        "sample_ids": aggregated_sample_ids,
+        "patient_ids": aggregated_patient_ids,
+        "y_true": np.stack(aggregated_labels, axis=0),
+        "y_prob": np.stack(aggregated_probabilities, axis=0),
+        "aggregation": {
+            "method": "monocular_patient_probability_or",
+            "dropped_unpaired_patients": len(dropped_patient_ids),
+        },
+    }
+
+
+def _expand_binary_outputs_to_normal_abnormal(outputs):
+    y_true = np.asarray(outputs["y_true"])
+    y_prob = np.asarray(outputs["y_prob"])
+    if y_true.ndim == 1:
+        y_true = y_true[:, None]
+        y_prob = y_prob[:, None]
+    if y_true.shape[1] != 1:
+        return outputs
+
+    abnormal_true = y_true[:, 0].astype(np.int64)
+    abnormal_prob = y_prob[:, 0]
+    expanded = dict(outputs)
+    expanded["y_true"] = np.stack([1 - abnormal_true, abnormal_true], axis=1)
+    expanded["y_prob"] = np.stack([1.0 - abnormal_prob, abnormal_prob], axis=1)
+    return expanded
+
+
+def _prepare_outputs_for_evaluation(config, outputs, label_names):
+    eval_cfg = config.get("eval", {})
+    prepared_outputs = outputs
+    prepared_label_names = label_names
+    use_author_metric = False
+
+    if eval_cfg.get("aggregate_monocular_to_patient", False):
+        if config["data"]["input_mode"] != "monocular":
+            raise ValueError("`aggregate_monocular_to_patient` is only supported for monocular experiments.")
+        prepared_outputs = _aggregate_monocular_outputs_to_patient(prepared_outputs)
+
+    if config["task"]["name"] == "two_category" and eval_cfg.get("use_author_metric_for_binary", False):
+        prepared_outputs = _expand_binary_outputs_to_normal_abnormal(prepared_outputs)
+        prepared_label_names = ["normal", "abnormal"]
+        use_author_metric = True
+
+    return prepared_outputs, prepared_label_names, use_author_metric
+
+
 def _release_model(model, device):
     if model is None:
         return
@@ -192,17 +308,24 @@ def _release_model(model, device):
 
 
 def _evaluation_scope(config):
+    if config["data"]["input_mode"] == "monocular" and config.get("eval", {}).get(
+        "aggregate_monocular_to_patient",
+        False,
+    ):
+        return "monocular_patient_level_aggregated"
     if config["data"]["input_mode"] == "monocular":
         return "single_eye_sample_level"
     return "binocular_patient_level"
 
 
 def _build_metric_block(config, split_name, outputs, threshold, label_names, prediction_csv_path=None, extra_fields=None):
+    eval_outputs, eval_label_names, use_author_metric = _prepare_outputs_for_evaluation(config, outputs, label_names)
     metric_suite = compute_metrics(
-        outputs["y_true"],
-        outputs["y_prob"],
+        eval_outputs["y_true"],
+        eval_outputs["y_prob"],
         threshold=threshold,
-        label_names=label_names,
+        label_names=eval_label_names,
+        use_author_metric=use_author_metric,
     )
     metric_block = {
         "author_eval": metric_suite["author_eval"],
@@ -214,11 +337,13 @@ def _build_metric_block(config, split_name, outputs, threshold, label_names, pre
         metric_block["prediction_csv"] = str(
             write_prediction_csv(
                 prediction_csv_path,
-                outputs["sample_ids"],
-                outputs["y_prob"],
-                label_names,
+                eval_outputs["sample_ids"],
+                eval_outputs["y_prob"],
+                eval_label_names,
             )
         )
+    if "aggregation" in eval_outputs:
+        metric_block["aggregation"] = eval_outputs["aggregation"]
     if extra_fields:
         metric_block.update(extra_fields)
     return metric_block

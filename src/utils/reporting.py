@@ -118,4 +118,11 @@ def build_metric_lines(split_name, model_name, metric_block, prefix=None):
             f"NumModels={metric_block.get('num_models')}"
         )
 
+    if "aggregation" in metric_block:
+        aggregation = metric_block["aggregation"]
+        lines.append(
+            f"{header} 聚合信息: Method={aggregation.get('method')} "
+            f"DroppedUnpairedPatients={aggregation.get('dropped_unpaired_patients', 0)}"
+        )
+
     return lines

@@ -27,7 +27,7 @@ def _safe_mean(values):
     return float(np.mean(values)) if values else float("nan")
 
 
-def compute_metrics(y_true, y_prob, threshold=0.5, label_names=None):
+def compute_metrics(y_true, y_prob, threshold=0.5, label_names=None, use_author_metric=False):
     y_true, y_prob = _as_2d(y_true, y_prob)
     y_pred = (y_prob > threshold).astype(np.int64)
 
@@ -51,7 +51,7 @@ def compute_metrics(y_true, y_prob, threshold=0.5, label_names=None):
         "metric_source": "author_evaluation",
         "threshold": float(threshold),
     }
-    if y_true.shape[1] == 8:
+    if y_true.shape[1] == 8 or use_author_metric:
         flat_true = y_true.flatten()
         flat_prob = y_prob.flatten()
         flat_pred = y_pred.flatten()
@@ -61,7 +61,7 @@ def compute_metrics(y_true, y_prob, threshold=0.5, label_names=None):
         final_score = float(np.mean([kappa, official_f1, auc])) if not np.isnan(auc) else float("nan")
         author_eval.update(
             {
-                "evaluation_type": "eight_category",
+                "evaluation_type": "eight_category" if y_true.shape[1] == 8 else "binary_author_metric",
                 "kappa": kappa,
                 "official_f1": official_f1,
                 "auc": auc,

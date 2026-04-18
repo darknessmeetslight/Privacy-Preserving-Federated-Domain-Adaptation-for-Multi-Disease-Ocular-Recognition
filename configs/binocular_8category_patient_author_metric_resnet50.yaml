@@ -1,6 +1,6 @@
 experiment:
-  name: binocular_8category_resnet50
-  output_dir: outputs/binocular_8category_resnet50
+  name: binocular_8category_patient_author_metric_resnet50
+  output_dir: outputs/binocular_8category_patient_author_metric_resnet50
 
 data:
   dataset_root: /home/chifujin/datasets/OIA-ODIR
@@ -70,7 +70,9 @@ domain_adaptation:
     strategy: mean  # 1个 domain adaptive CNN + 5个 local CNN，等权平均投票
 
 eval:
-  threshold: 0.5  # 二分类概率阈值；大于该值判为正类，与 ODIR 官方评估保持一致
+  threshold: 0.5  # 二分类概率阈值；大于该值判为正类，与论文作者计算指标方法保持一致
+  use_author_metric_for_binary: false
+  aggregate_monocular_to_patient: false
   splits:
     - on_site  # 评估 on-site test set
     - off_site  # 评估 off-site test set

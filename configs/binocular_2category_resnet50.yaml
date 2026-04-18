@@ -64,6 +64,8 @@ domain_adaptation:
 
 eval:
   threshold: 0.5
+  use_author_metric_for_binary: false
+  aggregate_monocular_to_patient: false
   splits:
     - on_site
     - off_site
