@@ -105,27 +105,23 @@ python test.py \
 - 隐私：对本地模型更新加入 Gaussian noise
 - 领域适配：
   - 第一步：domain confusion
-  - 第二步：6 模型等权投票（1 个 domain adaptive CNN + 5 个 local CNN）
+  - 第二步：Milti-expert learning
 
 ## 论文里没有明确写清、这里做了实现假设的地方
 
 1. 论文没有给出完整训练超参数，这里在 `config` 中提供了可改默认值。
-2. 论文没有明确公开 backbone 选择，这里按你的要求默认 `ResNet50`。
-3. 论文写了 binocular backbone 用 concat，同时又提到 concat type 为 `outer`，表述略有歧义。
-   - 这里默认使用 `concat`
-   - 同时保留 `outer` 选项，作为低维 outer-product 融合的近似实现
-4. 论文没有给出公开代码里的 2-category 精确定义，这里按 `normal vs abnormal` 实现。
-5. `monocular` 模式只读取 `Single-eye label/*.csv`，`binocular` 模式只读取官方 xlsx，二者完全分开，避免标签层级混用。
-6. `domain confusion` 阶段当前按你和作者确认后的理解实现：每个 site 上会同时更新该 site 的 `local CNN` 与一份下发过去的 `global CNN` 副本；随后把 5 份更新后的 global 副本再平均，得到唯一的 `domain adaptive CNN`。
-7. `multi-expert learning` 当前按固定投票实现，不额外训练新网络：最终输出由 `1 个 domain adaptive CNN + 5 个 local CNN` 做等权平均。
-8. 八分类时使用论文作者计算指标方法，统一输出 `Kappa`、`Official-F1`、`AUC`、`Final Score`，并同时输出类别平均与各类别的 `AUC/F1`。
-9. `monocular` 模式默认使用 `Single-eye label/*.csv` 的 eye-level 真值直接计算指标；如果启用 `eval.aggregate_monocular_to_patient`，则先把左右眼结果聚合成病例级再计算指标。
-10. 测试结果里会分开展示这些块：
+2. 论文没有给出公开代码里的 2-category 精确定义，这里按 `normal vs abnormal` 实现。
+3. `monocular` 模式只读取 `Single-eye label/*.csv`，`binocular` 模式只读取官方 xlsx，二者完全分开，避免标签层级混用。
+4. `domain confusion` 阶段：每个 site 上会同时更新该 site 的 `local CNN` 与一份下发过去的 `global CNN` 副本；随后把 5 份更新后的 global 副本再平均，得到唯一的 `domain adaptive CNN`。
+5. `multi-expert learning` 当前简化逻辑，按固定投票实现，不额外训练新网络：最终输出由 `1 个 domain adaptive CNN + 5 个 local CNN` 做等权平均。
+6. 八分类时使用论文作者计算指标方法，统一输出 `Kappa`、`Official-F1`、`AUC`、`Final Score`，并同时输出类别平均与各类别的 `AUC/F1`。
+7. `monocular` 模式默认使用 `Single-eye label/*.csv` 的 eye-level 真值直接计算指标；如果启用 `eval.aggregate_monocular_to_patient`，则先把左右眼结果聚合成病例级再计算指标。
+8. 测试结果里会分开展示这些块：
    - `federated_global_cnn`: 联邦平均得到的全局模型
    - `domain_adaptive_cnn`: 经过 domain confusion 后再聚合得到的全局模型
    - `local_cnns/site_i`: 每个 site 对应的 local 模型
    - `final_output_vote`: 上述 6 个模型的等权平均投票
-11. 训练阶段会在每个 federated round 聚合后，对 `on_site` 与 `off_site` 都做完整测试；有 `Final Score` 的配置用 `Final Score` 的 `(on_site + off_site) / 2` 选出最佳 federated global model，否则用 `Macro-F1` 的均值选优；之后的 `domain confusion` 从这份最佳 global model 出发。
+9. 训练阶段会在每个 federated round 聚合后，对 `on_site` 与 `off_site` 都做完整测试；有 `Final Score` 的配置用 `Final Score` 的 `(on_site + off_site) / 2` 选出最佳 federated global model，否则用 `Macro-F1` 的均值选优；之后的 `domain confusion` 从这份最佳 global model 出发。
 
 ## 配置切换示例
 
