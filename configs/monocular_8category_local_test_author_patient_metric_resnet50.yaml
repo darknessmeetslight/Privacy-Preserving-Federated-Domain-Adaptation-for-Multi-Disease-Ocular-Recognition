@@ -15,7 +15,7 @@ data:
       - train
       - on_site
       - off_site
-    test_ratio: 0.2
+    test_ratio: 0.3
     seed: 2026
     require_complete_pairs: true
   augment:

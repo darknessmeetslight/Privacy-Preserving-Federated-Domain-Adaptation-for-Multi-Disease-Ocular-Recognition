@@ -2,6 +2,24 @@
 
 本仓库是对论文《Privacy-Preserving Federated Learning With Domain Adaptation for Multi-Disease Ocular Disease Recognition》的一个复现代码
 
+## 当前分支目的
+
+当前分支 `exp/Federated-local-test` 的目的不是维护论文原始复现实验，而是基于现有单眼联邦框架，增加一套“本地测试集下发到各个 local site”的实验代码，用来评估个性化联邦学习设定下的方法效果。
+
+这个分支的核心实验目标是：
+
+- 单眼模式下，将 `train + on-site test + off-site test` 的单眼 CSV 标签读取后合并，但不修改原始 CSV 文件
+- 按 patient 维度划分 5 个 local sites，保证同一病人的左右眼始终落在同一个 local 中
+- 在每个 local 内继续划分 `train/test`，并保证本地测试集里的左右眼可以成对聚合到 patient-level
+- 分别评估 `local_i`、`global`、`vote(local_i + global)` 在 `site_i/test` 上的表现
+- 再将 5 个 local 的测试集汇总，评估 `federated_global_cnn` 与 `domain_adaptive_cnn + 5 个 local CNN` 的总体效果
+- 同时输出作者指标、patient 聚合指标和 single-eye 指标
+
+因此：
+
+- `master` 分支应继续作为论文复现主线
+- 当前分支用于本地 test / 个性化联邦实验，不与主线实验逻辑混用
+
 ## 目录
 
 - `configs/`: 训练和测试配置
