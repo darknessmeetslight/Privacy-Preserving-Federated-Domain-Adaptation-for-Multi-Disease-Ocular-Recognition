@@ -1,1 +1,1 @@
-"""Model components."""
+"""模型组件。"""
