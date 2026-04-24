@@ -3,7 +3,7 @@ experiment:
   output_dir: outputs/monocular_8category_local_test_author_patient_metric_resnet50
 
 data:
-  dataset_root: /home/a/datasets/OIA-ODIR
+  dataset_root: /home/datasets/OIA-ODIR/
   image_size: 224
   input_mode: monocular
   site_split:
@@ -45,7 +45,7 @@ train:
   seed: 42
   device: cuda:0
   mixed_precision: true
-  batch_size: 128
+  batch_size: 192
   num_workers: 4
   federated_rounds: 5
   local_epochs: 10
@@ -79,5 +79,5 @@ domain_adaptation:
 
 eval:
   threshold: 0.5
-  batch_size: 128
+  batch_size: 192
   use_author_metric_for_binary: false

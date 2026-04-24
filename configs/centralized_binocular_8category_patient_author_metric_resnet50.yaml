@@ -1,0 +1,54 @@
+experiment:
+  name: centralized_binocular_8category_patient_author_metric_resnet50
+  output_dir: outputs/centralized_binocular_8category_patient_author_metric_resnet50
+
+data:
+  dataset_root: /home/datasets/OIA-ODIR/
+  image_size: 224
+  input_mode: binocular
+  augment:
+    random_horizontal_flip: true
+    color_jitter: true
+
+task:
+  name: eight_category
+  label_names:
+    - N
+    - D
+    - G
+    - C
+    - A
+    - H
+    - M
+    - O
+
+model:
+  backbone: resnet50
+  pretrained: true
+  fusion: concat
+  outer_dim: 128
+  dropout: 0.1
+
+train:
+  seed: 42
+  device: auto
+  mixed_precision: true
+  batch_size: 128
+  num_workers: 4
+  epochs: 50
+  shuffle: true
+  optimizer:
+    name: adamw
+    lr: 0.0001
+    weight_decay: 0.0001
+  log_interval: 20
+
+eval:
+  threshold: 0.5
+  batch_size: 128
+  eval_interval: 10
+  use_author_metric_for_binary: false
+  aggregate_monocular_to_patient: false
+  splits:
+    - on_site
+    - off_site

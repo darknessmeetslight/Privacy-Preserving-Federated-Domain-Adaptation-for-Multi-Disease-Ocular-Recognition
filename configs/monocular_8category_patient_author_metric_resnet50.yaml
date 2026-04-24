@@ -3,7 +3,7 @@ experiment:
   output_dir: outputs/monocular_8category_patient_author_metric_resnet50
 
 data:
-  dataset_root: /home/chifujin/datasets/OIA-ODIR
+  dataset_root: /home/datasets/OIA-ODIR/
   image_size: 224
   input_mode: monocular
   site_split:
